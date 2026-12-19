@@ -70,6 +70,15 @@ SELECT proxy_url(p.ip || ':' || p.port, p.protocol) AS url, p.countryCode, p.lat
 FROM (SELECT unnest(rows) AS p FROM read_json('https://proxmint.com/api/free-proxies?protocol=socks5'));
 ```
 
+Read a file through a proxy. DuckDB wants the host and the login in separate settings and refuses a full URL in `http_proxy`:
+
+```sql
+SET VARIABLE p = parse_proxy('gw.example.com:8080:bob:s3cret');
+SET http_proxy = getvariable('p').host || ':' || getvariable('p').port;
+SET http_proxy_username = getvariable('p').username;
+SET http_proxy_password = getvariable('p').password;
+```
+
 Give every row its own sticky [Proxmint](https://proxmint.com) IP by building the username in SQL
 ([targeting syntax](https://proxmint.com/docs/targeting)):
 
