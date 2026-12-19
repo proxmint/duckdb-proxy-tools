@@ -1,0 +1,125 @@
+# name: test/sql/proxy_tools.test
+# description: parse_proxy and proxy_url
+# group: [sql]
+
+statement error
+SELECT parse_proxy('1.2.3.4:8080');
+----
+Catalog Error
+
+require proxy_tools
+
+# The common formats all read as the same proxy
+query IIIII
+SELECT DISTINCT p.scheme, p.host, p.port, p.username, p.password
+FROM (SELECT unnest(['1.2.3.4:8080:bob:s3cret', 'bob:s3cret@1.2.3.4:8080', 'bob:s3cret:1.2.3.4:8080',
+                     '1.2.3.4:8080@bob:s3cret', '  1.2.3.4:8080:bob:s3cret  ']) AS line) t, (SELECT parse_proxy(line) AS p);
+----
+NULL	1.2.3.4	8080	bob	s3cret
+
+query T
+SELECT parse_proxy('SOCKS5://bob:p%40ss@gw.example.com:1080/');
+----
+{'scheme': socks5, 'host': gw.example.com, 'port': 1080, 'username': bob, 'password': p@ss}
+
+# No login, an empty login, and a URL with only a user
+query T
+SELECT parse_proxy(unnest(['1.2.3.4:80', '1.2.3.4:80::', 'http://KEY@1.2.3.4:80']));
+----
+{'scheme': NULL, 'host': 1.2.3.4, 'port': 80, 'username': NULL, 'password': NULL}
+{'scheme': NULL, 'host': 1.2.3.4, 'port': 80, 'username': NULL, 'password': NULL}
+{'scheme': http, 'host': 1.2.3.4, 'port': 80, 'username': KEY, 'password': NULL}
+
+# A password may hold ":" and "@", and a numeric one doesn't flip the order
+query I
+SELECT parse_proxy(unnest(['1.2.3.4:8080:bob:a:b', 'bob:p@ss@1.2.3.4:8080', '1.2.3.4:8080@bob:p@ss', 'bob:12345:1.2.3.4:8080'])).password;
+----
+a:b
+p@ss
+p@ss
+12345
+
+# IPv6 in brackets, and a name without a dot only in a URL
+query II
+SELECT p.host, p.port
+FROM (SELECT parse_proxy(unnest(['[2001:db8::1]:8080', '[2001:db8::1]:8080:bob:pw', 'http://bob:pw@[2001:db8::1]:8080', 'http://proxy:3128', 'proxy:3128'])) AS p);
+----
+2001:db8::1	8080
+2001:db8::1	8080
+2001:db8::1	8080
+proxy	3128
+NULL	NULL
+
+# In a URL the login comes first, unless only the other order has a real host in it
+query II
+SELECT p.host, p.port
+FROM (SELECT parse_proxy(unnest(['http://10.0.0.1:99@1.2.3.4:8080', '10.0.0.1:99@1.2.3.4:8080', 'http://gw.example.com:80@bob:123', 'http://bob:123@proxy:80'])) AS p);
+----
+1.2.3.4	8080
+10.0.0.1	99
+gw.example.com	80
+proxy	80
+
+# Not a proxy
+query I
+SELECT count(*) FROM (SELECT unnest(['', ' ', 'hello', '1.2.3.4', '1.2.3.4:99999', '1.2.3.4:0', '1.2.3.4:80:bob',
+  'nohost:80:bob:pw', 'ftp://1.2.3.4:80', 'http://', ':80', '1..2:80', '[::1]', E'1.2.3.4:80:a:b\n5.6.7.8:80:a:b', NULL]) AS line)
+WHERE parse_proxy(line) IS NOT NULL OR proxy_url(line) IS NOT NULL;
+----
+0
+
+query I
+SELECT proxy_url(unnest(['1.2.3.4:8080', '1.2.3.4:8080:bob:s3cret', 'SOCKS5://bob:s3cret@1.2.3.4:8080', '[::1]:80', 'http://KEY@1.2.3.4:80']));
+----
+http://1.2.3.4:8080
+http://bob:s3cret@1.2.3.4:8080
+socks5://bob:s3cret@1.2.3.4:8080
+http://[::1]:80
+http://KEY@1.2.3.4:80
+
+# The second argument fills in a missing scheme and never replaces one
+query I
+SELECT proxy_url(unnest(['1.2.3.4:8080', 'http://1.2.3.4:8080']), 'SOCKS5');
+----
+socks5://1.2.3.4:8080
+http://1.2.3.4:8080
+
+query II
+SELECT proxy_url(NULL, 'http'), proxy_url('1.2.3.4:80', NULL);
+----
+NULL	NULL
+
+statement error
+SELECT proxy_url('1.2.3.4:80', 'ftp');
+----
+the default scheme must be http, https, socks4, socks4a, socks5 or socks5h
+
+# Logins are percent-encoded once, whether or not they came encoded
+query I
+SELECT proxy_url(unnest(['1.2.3.4:8080:bob:p@ss:w/rd', 'http://bob:p%40ss%3aw%2Frd@1.2.3.4:8080', '1.2.3.4:8080:login__cr.us;sessid.a1:pw', '1.2.3.4:8080:bob:é', 'http://bob:100%@1.2.3.4:8080']));
+----
+http://bob:p%40ss%3Aw%2Frd@1.2.3.4:8080
+http://bob:p%40ss%3Aw%2Frd@1.2.3.4:8080
+http://login__cr.us;sessid.a1:pw@1.2.3.4:8080
+http://bob:%C3%A9@1.2.3.4:8080
+http://bob:100%25@1.2.3.4:8080
+
+# Bytes that aren't UTF-8 stay encoded instead of breaking the query
+query I
+SELECT parse_proxy('http://bob:%FF%00@1.2.3.4:80').password;
+----
+%FF%00
+
+# More rows than one vector, with NULLs and junk in between
+query III
+SELECT count(p), count(DISTINCT p.host), sum(p.port)
+FROM (SELECT parse_proxy(CASE i % 3 WHEN 0 THEN NULL WHEN 1 THEN 'junk' ELSE '10.0.' || (i // 256) || '.' || (i % 256) || ':80:user:a-password-longer-than-twelve' END) AS p
+      FROM range(30000) t(i));
+----
+10000	10000	800000
+
+query I
+SELECT count(*) FROM range(30000) t(i)
+WHERE proxy_url('gw.example.com:80:u' || i || ':a-password-longer-than-twelve-' || i) <> 'http://u' || i || ':a-password-longer-than-twelve-' || i || '@gw.example.com:80';
+----
+0
